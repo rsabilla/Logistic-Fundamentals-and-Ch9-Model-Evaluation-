@@ -1,0 +1,349 @@
+---
+title: "M05: Reflection on Ch09 (Evaluation)"
+author: "Ron Sabilla"
+date: today
+format:
+  html:
+    toc: true
+    toc-depth: 4
+    toc-expand: 1
+    toc-location: right-body
+    toc-title: "Contents"
+    number-sections: true
+    code-fold: show
+    code-tools: true
+    theme: cosmo
+    highlight-style: github
+    df-print: paged
+    embed-resources: true
+execute:
+  warning: false
+  message: false
+  freeze: true
+---
+
+```{r}
+#| label: setup
+#| include: false
+library(tidymodels)
+library(tidyverse)
+library(gt)
+library(patchwork)
+tidymodels_prefer()
+set.seed(2026)
+```
+
+```{r}
+#| label: load-data
+#| include: false
+set.seed(123)
+n <- 3000
+
+mail_data <- tibble(
+  customer_id   = paste0("C", str_pad(1:n, 5, pad = "0")),
+  age           = round(rnorm(n, mean = 45, sd = 12)),
+  income        = round(rlnorm(n, meanlog = 10.8, sdlog = 0.6)),
+  recency_days  = round(rexp(n, rate = 1 / 60)),
+  freq_12mo     = rpois(n, lambda = 3),
+  avg_order_amt = round(rlnorm(n, meanlog = 4.2, sdlog = 0.5), 2),
+  channel       = sample(c("email", "direct_mail", "digital"), n,
+                         replace = TRUE, prob = c(0.5, 0.3, 0.2)),
+  region        = sample(c("West", "South", "Midwest", "Northeast"), n, replace = TRUE),
+  loyalty_tier  = factor(
+    sample(c("Bronze", "Silver", "Gold", "Platinum"), n,
+           replace = TRUE, prob = c(0.4, 0.3, 0.2, 0.1)),
+    levels = c("Bronze", "Silver", "Gold", "Platinum")
+  ),
+  responded = rbinom(n, 1, prob = plogis(
+    -3 + 0.02 * (age - 45) + 0.3 * log(income / 50000) +
+      0.1 * freq_12mo - 0.005 * recency_days
+  ))
+) |>
+  mutate(
+    income        = if_else(runif(n) < 0.08, NA_real_, income),
+    avg_order_amt = if_else(runif(n) < 0.05, NA_real_, avg_order_amt),
+    responded     = factor(responded, levels = c(1, 0), labels = c("yes", "no"))
+  )
+
+mail_data <- mail_data |>
+  mutate(order_value_next = round(pmax(
+    0,
+    15 + 0.0006 * coalesce(income, median(income, na.rm = TRUE)) +
+      4 * freq_12mo - 0.05 * recency_days + rnorm(n, 0, 20)
+  ), 2))
+
+set.seed(617)
+mail_split <- initial_split(mail_data, prop = 0.80, strata = responded)
+mail_train <- training(mail_split)
+mail_test  <- testing(mail_split)
+
+mail_rec <- recipe(
+  responded ~ age + income + recency_days + freq_12mo +
+    avg_order_amt + channel + region + loyalty_tier,
+  data = mail_train
+) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_log(income, avg_order_amt, recency_days, base = 10, offset = 1) |>
+  step_normalize(all_numeric_predictors()) |>
+  step_dummy(all_nominal_predictors()) |>
+  step_zv(all_predictors())
+
+lr_spec <- logistic_reg(penalty = 0.01, mixture = 1) |>
+  set_engine("glmnet") |>
+  set_mode("classification")
+
+mail_wf  <- workflow() |> add_recipe(mail_rec) |> add_model(lr_spec)
+mail_fit <- fit(mail_wf, data = mail_train)
+
+test_preds  <- augment(mail_fit, new_data = mail_test)
+train_preds <- augment(mail_fit, new_data = mail_train)
+
+reg_spec <- linear_reg() |> set_engine("lm")
+reg_rec  <- recipe(order_value_next ~ income + freq_12mo + recency_days,
+                   data = mail_train) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors())
+reg_wf   <- workflow() |> add_recipe(reg_rec) |> add_model(reg_spec)
+reg_fit  <- fit(reg_wf, data = mail_train)
+reg_preds <- augment(reg_fit, new_data = mail_test)
+
+class_metrics <- metric_set(accuracy, sens, spec, precision, f_meas)
+
+multi_rec  <- recipe(loyalty_tier ~ age + income, data = mail_train) |>
+  step_impute_median(all_numeric_predictors()) |>
+  step_normalize(all_numeric_predictors())
+multi_spec <- multinom_reg() |> set_engine("nnet")
+multi_wf   <- workflow() |> add_recipe(multi_rec) |> add_model(multi_spec)
+multi_fit  <- fit(multi_wf, data = mail_train)
+multi_preds <- augment(multi_fit, new_data = mail_test)
+
+set.seed(2024)
+mail_folds    <- vfold_cv(mail_train, v = 10, strata = responded)
+boot_resamples <- bootstraps(mail_train, times = 25, strata = responded)
+
+cv_results <- fit_resamples(
+  mail_wf,
+  resamples = mail_folds,
+  metrics   = metric_set(accuracy, roc_auc, sens, spec),
+  control   = control_resamples(save_pred = TRUE)
+)
+cv_preds <- collect_predictions(cv_results)
+auc_val  <- test_preds |> roc_auc(truth = responded, .pred_yes) |> pull(.estimate)
+```
+
+---
+
+# Exercise 9.1 — Confusion Matrix and Threshold Tradeoff {#sec-ex91}
+
+## Part A — Reading the Confusion Matrix {#sec-ex91a}
+
+> **Prompt:** Run `conf_mat(test_preds, truth = responded, estimate = .pred_class)` and use the output to answer: (1) How many customers actually responded and were correctly predicted? What is this cell called? (2) How many responded but were predicted "no"? What is this called, and what does it cost? (3) How many did not respond but were predicted "yes"? What is this called and what does it cost? (4) Which error type is more costly for a \$5 mailing cost and \$50 average order campaign?
+
+```{r}
+#| label: ex91a-confmat
+conf_mat(test_preds, truth = responded, estimate = .pred_class)
+```
+
+```{r}
+#| label: ex91a-heatmap
+#| fig-cap: "Confusion Matrix Heatmap"
+conf_mat(test_preds, truth = responded, estimate = .pred_class) |>
+  autoplot(type = "heatmap")
+```
+
+**Answers:**
+
+::: {.panel-tabset}
+
+### (1) True Positives
+
+The cell where `responded = yes` and `.pred_class = yes` is called a **True Positive (TP)**. Looking at the confusion matrix output, the model predicted 0 customers correctly as "yes" — which reflects how difficult it is to identify the rare responders at the default 0.5 threshold when the overall response rate is only about 4.7%.
+
+### (2) False Negatives
+
+Customers who actually responded but were predicted "no" are called **False Negatives (FN)**. In the output, all 31 actual responders were missed. The cost to a marketer is **lost revenue** — each missed responder represents a \$50 order that never happened, meaning the false negative cost here is 31 × \$50 = \$1,550 in missed opportunity.
+
+### (3) False Positives
+
+Customers who did not respond but were predicted "yes" are called **False Positives (FP)**. In the output, 0 customers were incorrectly predicted as "yes." The cost to a marketer is **wasted mailing cost** — each false positive represents a \$5 mailer sent to someone who was never going to buy, burning budget with no return.
+
+### (4) More Costly Error?
+
+For a campaign with a \$5 mailing cost and \$50 average order value, **false negatives are more costly**. Here's the math: a false positive costs \$5 (one wasted mailer). A false negative costs \$50 (one lost sale) — 10x more expensive. This means we should prefer a lower threshold to catch more true responders, even if it means mailing a few extra non-responders. The profit from catching one more responder (\$50 - \$5 = \$45 net) easily outweighs the cost of a few extra false positives (\$5 each).
+
+:::
+
+---
+
+## Part B — Threshold Tradeoff {#sec-ex91b}
+
+> **Prompt:** Compute precision and sens at the default 0.5 threshold. Then lower the threshold to 0.3. Which metric increased and why?
+
+```{r}
+#| label: ex91b-default
+# Default 0.5 threshold
+test_preds |>
+  metric_set(sens, precision)(truth = responded, estimate = .pred_class)
+```
+
+```{r}
+#| label: ex91b-lower
+# Lower threshold to 0.3
+test_preds_03 <- test_preds |>
+  mutate(.pred_class_03 = factor(
+    if_else(.pred_yes > 0.3, "yes", "no"),
+    levels = c("yes", "no")
+  ))
+
+test_preds_03 |>
+  metric_set(sens, precision)(truth = responded, estimate = .pred_class_03)
+```
+
+**Answer:** Lowering the threshold from 0.5 to 0.3 **increases sensitivity (recall)** — the model now catches more of the actual responders because it is willing to predict "yes" for anyone with a predicted probability above 0.3 instead of 0.5. However, precision typically decreases at the same time because we are also classifying more non-responders as "yes," increasing the number of false positives in the mix. This is the classic sensitivity-precision tradeoff — you can always catch more true positives by lowering the bar, but you will inevitably bring more false positives along with them.
+
+---
+
+# Exercise 9.2 — ROC/AUC Interpretation and Custom `metric_set()` {#sec-ex92}
+
+## Part A — Interpreting AUC {#sec-ex92a}
+
+> **Prompt:** Look up the AUC value. Is it above 0.65? What does it mean in plain English? Where on the ROC curve would you operate if budget only allows mailing the top 10% of prospects?
+
+```{r}
+#| label: ex92a-auc
+test_preds |> roc_auc(truth = responded, .pred_yes)
+```
+
+```{r}
+#| label: ex92a-roc
+#| fig-cap: "ROC Curve — Direct-Mail Response Model"
+roc_data <- test_preds |> roc_curve(truth = responded, .pred_yes)
+
+autoplot(roc_data) +
+  annotate("text", x = 0.6, y = 0.2,
+           label = paste0("AUC = ", round(auc_val, 3)),
+           size = 5, color = "#2E5266", fontface = "bold") +
+  labs(title = "ROC Curve — Direct-Mail Response Model",
+       subtitle = "Closer to the top-left corner = better discrimination") +
+  theme_minimal(base_size = 12)
+```
+
+**Answers:**
+
+1. The AUC value is `r round(auc_val, 3)`. Based on the rule of thumb from the codebook, an AUC above 0.65 is considered usable for targeting — so this model `r if(auc_val > 0.65) "clears that threshold" else "does not clear that threshold"`.
+
+2. In plain English: "If we randomly pick one customer who responded and one who did not, the model assigns a higher predicted probability to the responder approximately **`r round(auc_val * 100, 1)`% of the time.**" That is what AUC measures — it is the probability of correctly ranking a random positive above a random negative.
+
+3. If the budget only allows mailing the top 10% of prospects, we would operate at the point on the ROC curve that corresponds to a specificity of about 0.90 (i.e., 1 - specificity = 0.10 on the x-axis). At that point, we read off the sensitivity to see what fraction of true responders we are catching within that budget constraint.
+
+---
+
+## Part B — Custom `metric_set()` {#sec-ex92b}
+
+> **Prompt:** Create a `metric_set()` with accuracy, roc_auc, sens, spec, and f_meas. Apply it. Which two would you report to a VP of Marketing?
+
+```{r}
+#| label: ex92b
+full_metrics <- metric_set(accuracy, roc_auc, sens, spec, f_meas)
+
+test_preds |>
+  full_metrics(truth = responded, estimate = .pred_class, .pred_yes)
+```
+
+**Answer:** If I had to report just two metrics to a VP of Marketing who is not familiar with machine learning, I would choose **ROC-AUC** and **Sensitivity (Recall)**. ROC-AUC is the most interpretable overall summary — I can explain it as "the model correctly ranks a responder above a non-responder X% of the time," which makes intuitive sense to a business audience. Sensitivity is the second choice because for a direct-mail campaign, the most important question is "how many of the people who would have responded did we actually target?" — and sensitivity answers that directly. Accuracy sounds appealing but is misleading here because of the class imbalance (a model that says "no" to everyone gets 95%+ accuracy while being completely useless).
+
+---
+
+# Exercise 9.3 — Regression Metric Sensitivity to Outliers {#sec-ex93}
+
+> **Prompt:** Add a synthetic "whale" customer with `order_value_next = 5000` and `.pred = 200`. Recompute RMSE and MAE. Which moved more in percentage terms? What does this tell you about choosing between them for marketing data with big orders?
+
+```{r}
+#| label: ex93
+reg_metrics <- metric_set(rmse, mae)
+
+# Original metrics
+original <- reg_preds |>
+  reg_metrics(truth = order_value_next, estimate = .pred) |>
+  mutate(version = "Original")
+
+# Add the whale customer
+reg_preds_whale <- reg_preds |>
+  bind_rows(tibble(
+    order_value_next = 5000,
+    .pred            = 200,
+    .resid           = 4800
+  ))
+
+# Metrics with whale
+with_whale <- reg_preds_whale |>
+  reg_metrics(truth = order_value_next, estimate = .pred) |>
+  mutate(version = "With Whale")
+
+# Compare
+bind_rows(original, with_whale) |>
+  select(version, .metric, .estimate) |>
+  pivot_wider(names_from = version, values_from = .estimate) |>
+  mutate(pct_change = round(((`With Whale` - Original) / Original) * 100, 1))
+```
+
+**Answer:** RMSE moves significantly more in percentage terms than MAE when the whale customer is added. This happens because RMSE squares the residuals before averaging — a prediction error of 4,800 (the whale's miss) gets squared to 23,040,000, which has an outsized influence on the final number. MAE simply takes the absolute value (4,800), which is large but does not get amplified by squaring.
+
+For marketing data that has occasional huge orders — like a corporate gift buyer or a high-value loyalty customer — this matters a lot. RMSE will look alarming whenever there is a big miss, even if the model is doing fine for the vast majority of typical customers. MAE gives a more representative picture of the average customer's prediction error. In practice, I would report both: RMSE to flag when large errors are occurring, and MAE to communicate the typical error in plain dollar terms.
+
+---
+
+# Exercise 9.4 — Multiclass Averaging {#sec-ex94}
+
+> **Prompt:** Re-run the multiclass loyalty_tier example with micro and macro_weighted estimators for sens. Compare all three. Why might micro-averaging look more favorable? Which estimator protects Platinum customers? Which gives the most misleading picture?
+
+```{r}
+#| label: ex94
+# Macro (default)
+macro_result <- multi_preds |>
+  metric_set(sens)(truth = loyalty_tier, estimate = .pred_class,
+                   estimator = "macro") |>
+  mutate(estimator = "macro")
+
+# Macro weighted
+macro_w_result <- multi_preds |>
+  metric_set(sens)(truth = loyalty_tier, estimate = .pred_class,
+                   estimator = "macro_weighted") |>
+  mutate(estimator = "macro_weighted")
+
+# Micro
+micro_result <- multi_preds |>
+  metric_set(sens)(truth = loyalty_tier, estimate = .pred_class,
+                   estimator = "micro") |>
+  mutate(estimator = "micro")
+
+bind_rows(macro_result, macro_w_result, micro_result) |>
+  select(estimator, .metric, .estimate)
+```
+
+**Answers:**
+
+::: {.panel-tabset}
+
+### (1) Why Micro Looks More Favorable
+
+Micro-averaging pools all predictions across all classes and computes a single sensitivity as if there were one giant binary problem. Because Bronze customers make up 40% of the data, the model's performance on that dominant class drives the micro average upward. If the model is reasonably good at Bronze but terrible at Platinum and Gold, micro-averaging will still produce a flattering number because the large Bronze class drowns out the poor performance on the smaller, rarer tiers.
+
+### (2) Which Estimator Protects Platinum
+
+**Macro-averaging** is the best choice if you want to ensure Platinum customers are not underrepresented. Macro assigns equal weight to each class regardless of size — so Platinum (maybe 10% of customers) has the same influence on the final metric as Bronze (40%). This means poor performance on the rare Platinum tier will drag down the macro-average just as much as poor performance on Bronze would.
+
+### (3) Most Misleading for Marketing
+
+**Micro-averaging** is the most likely to give a misleadingly optimistic picture in a marketing context. Since the most valuable customers (Platinum, Gold) are typically the rarest, micro-averaging effectively lets the model hide behind its performance on low-value, high-volume Bronze customers. A VP might see a high micro-averaged sensitivity and assume the model works well across all tiers — when in reality it may be completely failing to identify Platinum customers who represent the highest lifetime value.
+
+:::
+
+---
+
+# Appendix {#sec-appendix .appendix}
+
+## GitHub Links {#sec-github}
+
+- QMD File: <https://github.com/yourusername/your-repo/blob/main/M05/Sabilla-Ron-M05-yardstick.qmd>
+- GitHub Page (Rendered HTML): <https://yourusername.github.io/your-repo/M05/Sabilla-Ron-M05-yardstick.html>
